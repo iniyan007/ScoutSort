@@ -1,0 +1,12 @@
+[theme]
+primaryColor = "#14877f"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f1f6f6"
+textColor = "#1f2d33"
+baseRadius = "small"
+
+[browser]
+gatherUsageStats = false
+
+[server]
+address = "localhost"
