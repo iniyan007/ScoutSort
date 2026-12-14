@@ -88,5 +88,5 @@ def test_wrong_request_can_be_retyped_in_place(app):
 def test_wrong_follow_up_leaves_the_list_on_screen(app):
     finished_search(app.run())
     app.chat_input[0].set_value("blah blah").run()
-    assert not app.exception and any("couldn't find a change" in w.value for w in app.warning)
+    assert not app.exception and any("couldn't find a change" in m.value for m in app.markdown)
     assert any("Shortlist (" in s.value for s in app.subheader) and app.chat_input
