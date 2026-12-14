@@ -3,7 +3,18 @@ primaryColor = "#14877f"
 backgroundColor = "#ffffff"
 secondaryBackgroundColor = "#f1f6f6"
 textColor = "#1f2d33"
-baseRadius = "small"
+borderColor = "#dbe7e6"
+baseRadius = "medium"
+
+[theme.sidebar]
+backgroundColor = "#0e2f2c"
+secondaryBackgroundColor = "#17423e"
+textColor = "#e3f1ef"
+primaryColor = "#4fd1c1"
+borderColor = "#24524d"
+
+[client]
+toolbarMode = "minimal"
 
 [browser]
 gatherUsageStats = false

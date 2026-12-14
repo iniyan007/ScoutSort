@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -15,13 +17,17 @@ from scoutsort.config import DEFAULT_SHORTLIST_SIZE, ROOT, TARGETS
 from scoutsort.data import load_dataset
 from scoutsort.engines import RuleEngine, make_engine
 from scoutsort.guardrails import check_request
-from scoutsort.models import METRICS, ROLE_POSITIONS, AgentState, Candidate, Decision, Phase
+from scoutsort.models import METRICS, ROLE_POSITIONS, AgentState, Candidate, Decision, Need, Phase
 from scoutsort.stages.orchestration import ScoutAgent
 from scoutsort.store import Store
+from scoutsort import ui
 
 load_dotenv(ROOT / ".env")
 st.set_page_config(page_title="ScoutSort", page_icon=":material/sports_soccer:", layout="wide")
+st.html(ui.CSS)
+st.logo(str(ROOT / "assets" / "logo.svg"), icon_image=str(ROOT / "assets" / "icon.svg"), size="large")
 
+EXAMPLE_ICONS = [":material/shield:", ":material/sports_handball:", ":material/bolt:"]
 EXAMPLES = {
     "Ball-winning midfielder": "The coach wants a midfielder under twenty-four who wins the ball and passes forward, "
                                "with a contract ending within a year and a wage within budget.",
@@ -47,6 +53,15 @@ def get_store() -> Store:
 
 def shortlist_length() -> int:
     return int(get_store().get_setting("shortlist_length", str(DEFAULT_SHORTLIST_SIZE)))
+
+
+@contextmanager
+def bot_turn(name: str) -> Iterator[None]:
+    """A ScoutSort message that holds widgets, lined up with the bubbles in `ui.conversation`."""
+    with st.container(horizontal=True, gap="small"):
+        st.html(ui.avatar("bot"), width=32)
+        with st.container(key=f"bot-{name}"):
+            yield
 
 
 def keep(state: AgentState) -> None:
@@ -82,7 +97,7 @@ def reset() -> None:
 def run_search(state: AgentState) -> None:
     state = state.model_copy(deep=True)
     past = get_store().past_decisions(except_search=st.session_state.search_id)
-    with st.status("Building your shortlist", expanded=True) as status:
+    with bot_turn("working"), st.status("Building your shortlist", expanded=True) as status:
         get_agent().run(state, past, progress=st.write)
         status.update(label="Shortlist ready", state="complete", expanded=False)
     keep(state)
@@ -136,30 +151,24 @@ def badges(flags: list[str]) -> str:
 
 def player_card(c: Candidate, decided: dict) -> None:
     p, sid = c.player, st.session_state.search_id
-    with st.container(border=True):
-        score, about, choose = st.columns([1, 6, 3], vertical_alignment="top")
+    key, note_key = f"decision-{sid}-{p.id}", f"note-{sid}-{p.id}"
+    if key not in st.session_state:
+        saved = decided.get(p.id)
+        st.session_state[key] = saved["decision"] if saved else None
+        st.session_state[note_key] = saved["note"] if saved else ""
+    # The container's key carries the decision, so the style sheet can mark the card.
+    state = (st.session_state[key] or "open").lower().replace(" ", "-")
+    with st.container(border=True, key=f"card-{state}-{p.id}"):
+        score, about, choose = st.columns([1.1, 5.4, 3.6], vertical_alignment="top")
         with score:
-            st.metric(f"#{c.rank}" if c.rank else "Not ranked", f"{c.score:.0f}",
-                      help="Fit out of 100: 85% stats, 15% position. "
-                           + ("Provisional, because of the few minutes played." if not c.rank else ""))
-            if c.level_with_previous:
-                st.caption("Level with the player above")
+            st.html(ui.score_badge(c))
         with about:
-            others = [x for x in p.positions if x != p.primary_position]
-            st.markdown(f"**{p.name}**, {p.age}, {p.primary_position}{' (' + ', '.join(others) + ')' if others else ''}")
-            st.markdown(c.reason)
+            st.html(ui.player_body(c, f"Wage {wage(p.weekly_wage)}"))
             if c.blocked_by:
                 st.markdown(f":red-badge[{c.blocked_by}]")
-            st.caption(f"{p.team}, {p.league}. {p.minutes:,} minutes. Wage {wage(p.weekly_wage)}. "
-                       f"Contract to {p.contract_end:%b %Y}.")
             if c.flags:
                 st.markdown(badges(c.flags))
         with choose:
-            key, note_key = f"decision-{sid}-{p.id}", f"note-{sid}-{p.id}"
-            saved = decided.get(p.id)
-            if key not in st.session_state:
-                st.session_state[key] = saved["decision"] if saved else None
-                st.session_state[note_key] = saved["note"] if saved else ""
             st.segmented_control(f"Your decision on {p.name}", [d.value for d in Decision], key=key,
                                  label_visibility="collapsed", on_change=save_decision, args=(p.id,))
             st.text_input(f"Note on {p.name}", key=note_key, placeholder="Add a note", label_visibility="collapsed",
@@ -254,10 +263,11 @@ def edit_brief(state: AgentState) -> None:
 
 
 def ask_questions(state: AgentState) -> None:
-    with st.chat_message("assistant"):
+    with bot_turn("questions"):
+        st.html('<div class="ss-who">ScoutSort</div>')
         st.markdown("Before I search, help me settle this." if len(state.questions) == 1
                     else f"Before I search, help me settle {len(state.questions)} things.")
-        with st.form(f"questions-{state.rounds}", enter_to_submit=False):
+        with st.form(f"questions-{state.rounds}", enter_to_submit=False, border=False):
             for q in state.questions:
                 key = f"q-{st.session_state.search_id}-{state.rounds}-{q.field}"
                 st.pills(f"**{q.text}**", q.options, key=key, help=q.why)
@@ -276,34 +286,35 @@ def ask_questions(state: AgentState) -> None:
 
 def try_again(state: AgentState) -> None:
     """After a request the agent couldn't use: say why, show what works, and take another."""
-    with st.chat_message("assistant"):
+    with bot_turn("retry"):
+        st.html('<div class="ss-who">ScoutSort</div>')
         st.markdown(state.message)
         st.markdown("Type it again below. It helps to include the position, how they should play, and any limit on "
                     "age, wage or contract. Or start from an example:")
         example_buttons()
-    with st.container():
-        if text := st.chat_input("For example: a striker under 25, strong, up to €10k a week"):
-            change(state, lambda s: get_agent().retry(s, text))
+    if text := st.chat_input("For example: a striker under 25, strong, up to €10k a week"):  # pinned to the bottom
+        change(state, lambda s: get_agent().retry(s, text))
 
 
 def example_buttons() -> None:
-    for col, (label, text) in zip(st.columns(3), EXAMPLES.items()):
-        col.button(label, help=text, on_click=begin, args=(text,), width="stretch")
+    for i, (col, (label, text)) in enumerate(zip(st.columns(3), EXAMPLES.items())):
+        col.button(label, help=text, on_click=begin, args=(text,), width="stretch", icon=EXAMPLE_ICONS[i],
+                   key=f"example-{i}")
 
 
 def show_results(state: AgentState) -> None:
     s, store, sid = state.shortlist, get_store(), st.session_state.search_id
     decided = store.decisions_for(sid)
     st.subheader(brief_line(state))
-    if state.need.style:
-        st.markdown(f"Style: {state.need.style}")
-    st.markdown(state.plan.approach)
-    for a in state.assumptions:
-        st.caption(f"Assumed: {a}")
-    with st.container():  # inside a container, so the page isn't pulled to the bottom
-        if text := st.chat_input("Change the search, for example: make it under 21"):
-            change(state, lambda s: get_agent().follow_up(s, text))
-    edit_brief(state)
+    st.html(ui.plan_note(state.need.style, state.plan.approach, state.assumptions))
+    passed = sum(c.passed for c in s.checks)
+    st.html(ui.tiles([
+        ("Ranked", len(s.ranked), "ok" if s.ranked else "warn"),
+        ("Limited data", len(s.limited_data), ""),
+        ("Just outside one limit", len(s.near_misses), ""),
+        ("Checks passed", f"{passed} of {len(s.checks)}", "ok" if passed == len(s.checks) else "warn"),
+    ]))
+    refine(state)
 
     if s.ranked:
         st.subheader(f"Shortlist ({len(s.ranked)})")
@@ -335,6 +346,52 @@ def show_results(state: AgentState) -> None:
     for role in state.other_roles:
         st.button(f"You also mentioned a {role}. Search for one now", key=f"other-{role}",
                   on_click=begin, args=(f"We need a {role}.",))
+    # Last on the page and sticky, so it stays at the bottom of the screen. A plain pinned chat field would
+    # scroll the page to the bottom on every update and hide the shortlist.
+    with st.container(key="chatbar"):
+        if text := st.chat_input("Tell me what to change, for example: make it under 21"):
+            change(state, lambda s: get_agent().follow_up(s, text))
+
+
+def suggestions(n: Need) -> list[str]:
+    """One-click changes worded the way the agent reads them, so even the built-in rules follow them."""
+    out = [f"Make it under {n.max_age}" if n.max_age and n.max_age > 17 else "Make it under 23"]
+    if n.max_weekly_wage:
+        lower = max(500, round(n.max_weekly_wage * 0.75 / 500) * 500)
+        if lower < n.max_weekly_wage:
+            out.append(f"Up to €{lower:,} a week")
+    else:
+        out.append("Up to €10,000 a week")
+    if (n.min_minutes or 0) < 900:
+        out.append("At least 900 minutes")
+    if not n.preferred_foot:
+        out.append("Left-footed")
+    return out[:4]
+
+
+def refine(state: AgentState) -> None:
+    """Change the search: type it, pick a suggestion, or edit the brief field by field."""
+    with st.container(border=True, key="refine"):
+        st.html('<div class="ss-section">Refine this search</div>'
+                '<div class="ss-sub">Type a change in the box at the bottom of the page, or pick one here. '
+                'Only what you mention changes.</div>')
+        with st.container(horizontal=True, gap="small"):
+            st.html('<span class="ss-try">Try</span>', width="content")
+            for i, label in enumerate(suggestions(state.need)):
+                if st.button(label, key=f"suggest-{i}", icon=":material/tune:"):
+                    change(state, lambda s, t=label: get_agent().follow_up(s, t))
+        edit_brief(state)
+
+
+def closing(state: AgentState) -> str:
+    """ScoutSort's last word once the list is ready, unless a newer message says more."""
+    s = state.shortlist
+    if state.phase is not Phase.DONE or s is None or state.message:
+        return ""
+    found = f"{len(s.ranked)} ranked" + (f", {len(s.limited_data)} with limited data" if s.limited_data else "") + (
+        f" and {len(s.near_misses)} just outside one limit" if s.near_misses else "")
+    return (f"Your shortlist is ready: {found}. Mark each player below, or tell me what to change, "
+            "for example “make it under 21”.")
 
 
 def search_page() -> None:
@@ -345,42 +402,40 @@ def search_page() -> None:
         if size != saved:
             get_store().set_setting("shortlist_length", str(size))
         if state:
-            st.button("New search", on_click=reset, width="stretch")
+            st.button("New search", on_click=reset, width="stretch", icon=":material/add:")
         earlier = [r for r in get_store().recent_searches() if r["id"] != st.session_state.get("search_id")]
         if earlier:
             st.caption("Earlier searches")
             for r in earlier:
                 when = datetime.fromisoformat(r["created_at"])
                 st.button(f"{r['role'].capitalize()}, {when:%d %b %H:%M}", key=f"open-{r['id']}", type="tertiary",
-                          on_click=open_search, args=(r["id"],))
+                          on_click=open_search, args=(r["id"],), icon=":material/history:")
 
-    st.title("Find a player")
     if state is None:
-        st.markdown("Describe who you need in your own words. I'll ask about anything unclear, then suggest players "
-                    "with reasons. You decide who makes the list.")
+        st.html(ui.hero())
+        st.html(ui.hints())
+        st.html('<div class="ss-label">Or start from an example</div>')
         example_buttons()
-        if text := st.chat_input("For example: a centre-back under 26, strong in duels, up to €10k a week"):
+        if text := st.chat_input("Describe the player you need, e.g. a centre-back under 26, strong in duels, "
+                                 "up to €10k a week"):  # pinned to the bottom
             begin(text)
             st.rerun()
         return
 
-    with st.chat_message("user"):
-        st.markdown((state.as_typed or state.request).replace("$", "\\$"))
-        for a in state.answers:
-            st.caption(f"{a.question} {a.answer}" if a.field != "follow_up" else a.answer)
-    for n in state.notices:
-        st.warning(n, icon=":material/info:")
+    st.html(ui.page_head("Find a player"))
+    st.html(ui.conversation(state.as_typed or state.request, state.answers, state.notices, closing(state)))
 
     if state.phase is Phase.DECLINED:
         try_again(state)
     elif state.message:
-        st.warning(state.message, icon=":material/info:")
+        with bot_turn("message"):
+            st.html('<div class="ss-who">ScoutSort</div>')
+            st.markdown(state.message)
     if state.phase is Phase.NEEDS_ANSWERS:
         ask_questions(state)
-        with st.container():
-            if text := st.chat_input("Typed the wrong thing? Enter a new request here"):
-                begin(text)
-                st.rerun()
+        if text := st.chat_input("Typed the wrong thing? Enter a new request here"):  # pinned to the bottom
+            begin(text)
+            st.rerun()
     elif state.phase is Phase.READY:
         run_search(state)
         st.rerun()
@@ -389,52 +444,141 @@ def search_page() -> None:
 
 
 def decisions_page() -> None:
-    st.title("Decisions and watchlist")
+    st.html(ui.page_head("Decisions and watchlist", "Every player you have marked on a shortlist, newest first."))
     rows = get_store().all_decisions()
     if not rows:
-        st.info("Nothing here yet. Decisions you make on a shortlist are saved here.")
+        st.html(ui.empty_state("No decisions yet",
+                               "Mark players Selected, Watchlist or Not selected on a shortlist and they appear here."))
+        st.page_link(PAGES["search"], label="Start a search", icon=":material/search:")
         return
+
     players = {p.id: p for p in load_dataset().players}
-    for decision in Decision:
-        group = [r for r in rows if r["decision"] == decision.value]
-        if not group:
-            continue
-        st.subheader(f"{decision.value} ({len(group)})")
-        table = pd.DataFrame([{
-            "Player": p.name, "Age": p.age, "Position": ", ".join(p.positions), "Team": p.team, "League": p.league,
-            "Wage": wage(p.weekly_wage), "Contract end": f"{p.contract_end:%b %Y}", "Search": r["role"],
-            "Note": r["note"], "Decided": r["decided_at"][:16].replace("T", " "),
-        } for r in group for p in [players[r["player_id"]]]])
-        st.dataframe(table, hide_index=True, width="stretch")
-        st.download_button("Download as CSV", table.to_csv(index=False), f"{decision.value.lower().replace(' ', '-')}.csv",
-                           "text/csv", key=f"csv-{decision.name}")
+    items = [{
+        "decision": r["decision"], "name": p.name, "age": p.age, "positions": ", ".join(p.positions), "team": p.team,
+        "league": p.league, "wage": wage(p.weekly_wage), "contract": f"{p.contract_end:%b %Y}", "note": r["note"] or "",
+        "search": r["role"] or "", "when": datetime.fromisoformat(r["decided_at"]).strftime("%d %b %Y, %H:%M"),
+    } for r in rows if (p := players.get(r["player_id"]))]
+
+    st.html(ui.tiles([
+        ("Selected", sum(i["decision"] == Decision.SELECTED.value for i in items), "ok"),
+        ("Watchlist", sum(i["decision"] == Decision.WATCH.value for i in items), ""),
+        ("Not selected", sum(i["decision"] == Decision.REJECTED.value for i in items), ""),
+        ("Searches", len({r["search_id"] for r in rows}), ""),
+    ]))
+
+    find, roles = st.columns([3, 2], vertical_alignment="bottom")
+    text = find.text_input("Find a player", placeholder="Name, team, league or note", key="decisions-find").strip().lower()
+    searches = sorted({i["search"] for i in items if i["search"]})
+    chosen = roles.multiselect("Search", searches, placeholder="All searches", key="decisions-role")
+    shown = [i for i in items if (not text or text in " ".join(str(i[k]) for k in ("name", "team", "league", "note")).lower())
+             and (not chosen or i["search"] in chosen)]
+
+    tabs = st.tabs([f"{d.value} ({sum(i['decision'] == d.value for i in shown)})" for d in Decision])
+    for tab, decision in zip(tabs, Decision):
+        group = [i for i in shown if i["decision"] == decision.value]
+        with tab:
+            if not group:
+                st.html(ui.empty_state(f"No players marked {decision.value}",
+                                       "Nothing matches the filters." if text or chosen else
+                                       "Players you mark this way on a shortlist appear here."))
+                continue
+            st.html(ui.decision_cards(group))
+            table = pd.DataFrame([{
+                "Player": i["name"], "Age": i["age"], "Position": i["positions"], "Team": i["team"],
+                "League": i["league"], "Wage": i["wage"], "Contract end": i["contract"], "Search": i["search"],
+                "Note": i["note"], "Decided": i["when"]} for i in group])
+            with st.expander("Show as a table"):
+                st.dataframe(table, hide_index=True, width="stretch")
+            st.download_button("Download as CSV", table.to_csv(index=False),
+                               f"{decision.value.lower().replace(' ', '-')}.csv", "text/csv",
+                               key=f"csv-{decision.name}", icon=":material/download:")
+
+
+# Two groups only: leagues the scout covers and the rest. Checked for colour-blind separation and contrast.
+COVERED, NEW = "#00998a", "#6a4ce2"
+
+
+def league_chart(usual: list[str]) -> None:
+    """Players taken forward (Selected or Watchlist) per league, so the spread beyond usual leagues shows."""
+    rows = [r for r in get_store().all_decisions() if r["decision"] in (Decision.SELECTED.value, Decision.WATCH.value)]
+    data = load_dataset()
+    league_of = {p.id: p.league for p in data.players}
+    counts = {league: {"Selected": 0, "Watchlist": 0} for league in data.leagues}
+    for r in rows:
+        if league := league_of.get(r["player_id"]):
+            counts[league][r["decision"]] += 1
+    frame = pd.DataFrame([{
+        "League": league, "Players": c["Selected"] + c["Watchlist"], "Selected": c["Selected"],
+        "Watchlist": c["Watchlist"], "Group": "Leagues you cover" if league in usual else "Other leagues",
+    } for league, c in counts.items()])
+
+    st.html('<div class="ss-section">Players taken forward, by league</div>'
+            '<div class="ss-sub">Selected or on the watchlist. Leagues are listed strongest first.</div>')
+    if not rows:
+        st.caption("No players taken forward yet.")
+        return
+    order = list(data.leagues)
+    base = alt.Chart(frame).encode(
+        y=alt.Y("League:N", sort=order, title=None, axis=alt.Axis(labelColor="#1f2d33", ticks=False, domain=False)),
+        x=alt.X("Players:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d", gridColor="#edf3f3",
+                                                         labelColor="#5b7472", domain=False, ticks=False)),
+        tooltip=["League", "Group", "Players", "Selected", "Watchlist"],
+    )
+    bars = base.mark_bar(height=16, cornerRadiusEnd=4).encode(
+        color=alt.Color("Group:N", scale=alt.Scale(domain=["Leagues you cover", "Other leagues"], range=[COVERED, NEW]),
+                        legend=alt.Legend(orient="top", title=None, labelColor="#1f2d33", symbolType="square")))
+    labels = base.mark_text(align="left", dx=6, color="#1f2d33", fontSize=12).encode(
+        text="Players:Q")
+    st.altair_chart((bars + labels).properties(height=40 * len(order) + 30).configure_view(stroke=None),
+                    width="stretch")
 
 
 def measures_page() -> None:
-    st.title("Measures")
+    st.html(ui.page_head("Measures", "How the tool is doing against the targets in the brief."))
     store, leagues = get_store(), list(load_dataset().leagues)
     saved = json.loads(store.get_setting("usual_leagues", json.dumps(leagues[:2])))
-    usual = st.multiselect("Leagues you already cover", leagues, saved)
-    if usual != saved:
-        store.set_setting("usual_leagues", json.dumps(usual))
-    got = store.measures(usual)
-    rows = [
-        ("Time to a shortlist", "minutes_to_shortlist", lambda v: f"{v:.1f} minutes", "or less", "searches"),
-        ("Listed players you selected or put on the watchlist", "share_taken_forward", lambda v: f"{v:.0%}", "or more", "players"),
-        ("Of those, players from leagues you don't cover", "share_outside_usual_leagues", lambda v: f"{v:.0%}", "or more", "players"),
-        ("Your confidence in the reasons, out of 5", "confidence", lambda v: f"{v:.1f}", "or more", "ratings"),
+    got = store.measures(saved)
+    rows = [  # short label for the card, full label for the table
+        ("Time to a shortlist", "From a new request to a finished list", "minutes_to_shortlist",
+         lambda v: f"{v:.1f} min", "or less", ("search", "searches")),
+        ("Taken forward", "Listed players you selected or put on the watchlist", "share_taken_forward",
+         lambda v: f"{v:.0%}", "or more", ("player shown", "players shown")),
+        ("From new leagues", "Of those, players from leagues you don't cover", "share_outside_usual_leagues",
+         lambda v: f"{v:.0%}", "or more", ("player taken forward", "players taken forward")),
+        ("Confidence in reasons", "Your star rating of the reasons, out of 5", "confidence",
+         lambda v: f"{v:.1f} / 5", "or more", ("rating", "ratings")),
     ]
-    table = []
-    for label, key, fmt, direction, unit in rows:
+    cards, table = [], []
+    for short, label, key, fmt, direction, units in rows:
         value, n = got[key]
+        unit = units[0] if n == 1 else units[1]
         target = TARGETS[key]
         met = None if value is None else (value <= target if direction == "or less" else value >= target)
+        progress = 0.0 if value is None else (
+            (1.0 if value <= target else target / value) if direction == "or less" else value / target)
+        cards.append({"label": short, "value": None if value is None else fmt(value),
+                      "target": f"{fmt(target)} {direction}", "met": met, "progress": progress,
+                      "based_on": f"{n} {unit}", "help": label})
         table.append({"Measure": label, "Result": "No data yet" if value is None else fmt(value),
                       "Target": f"{fmt(target)} {direction}",
                       "Status": "" if met is None else "Met" if met else "Not met", "Based on": f"{n} {unit}"})
-    st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
-    st.caption("The brief's remaining measure, the share of signed players the tool had found, needs signing records "
-               "that the data doesn't have.")
+    st.html(ui.measure_cards(cards))
+
+    chart, setting = st.columns([3, 2], gap="large")
+    with setting, st.container(border=True):
+        st.html('<div class="ss-section">Leagues you already cover</div>'
+                '<div class="ss-sub">Players from any other league count towards “From new leagues”.</div>')
+        usual = st.multiselect("Leagues you already cover", leagues, saved, label_visibility="collapsed")
+        if usual != saved:
+            store.set_setting("usual_leagues", json.dumps(usual))
+            st.rerun()
+    with chart:
+        league_chart(usual)
+
+    with st.expander("All measures as a table"):
+        st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
+        st.caption("The brief's remaining measure, the share of signed players the tool had found, needs signing "
+                   "records that the data doesn't have.")
 
 
 if "restored" not in st.session_state:  # a new session: first visit, refresh, or the app was restarted
@@ -442,17 +586,13 @@ if "restored" not in st.session_state:  # a new session: first visit, refresh, o
     if last := get_store().get_setting("open_search", ""):
         open_search(last)
 
-page = st.navigation([
-    st.Page(search_page, title="Search", icon=":material/search:", default=True),
-    st.Page(decisions_page, title="Decisions", icon=":material/fact_check:", url_path="decisions"),
-    st.Page(measures_page, title="Measures", icon=":material/monitoring:", url_path="measures"),
-])
-with st.sidebar:
-    engine = get_agent().engine
-    if isinstance(engine, RuleEngine):
-        st.warning("Claude is not connected, so built-in rules are reading your requests. "
-                   "Add your API key to .env and restart.")
-    else:
-        st.caption(f"Using {engine.name}")
-    st.caption("All player data is synthetic.")
+PAGES = {
+    "search": st.Page(search_page, title="Search", icon=":material/search:", default=True),
+    "decisions": st.Page(decisions_page, title="Decisions", icon=":material/fact_check:", url_path="decisions"),
+    "measures": st.Page(measures_page, title="Measures", icon=":material/monitoring:", url_path="measures"),
+}
+page = st.navigation(list(PAGES.values()))
 page.run()
+with st.sidebar:  # after the page, so it sits below the page's own sidebar controls
+    engine = get_agent().engine
+    st.html(ui.engine_status(not isinstance(engine, RuleEngine), engine.name))
