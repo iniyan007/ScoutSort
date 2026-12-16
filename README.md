@@ -183,7 +183,8 @@ All of these are in `scoutsort/config.py`.
 ## Data
 
 `data/ScoutSort_Synthetic_Data_v5.xlsx` is the team's workbook. Point `SCOUTSORT_DATA` at another file with the
-same sheets to replace it. Things to know:
+same sheets to replace it. To make a new workbook or check one, see
+`scoutsort/skills/scoutsort-synthetic-data/SKILL.md`. Things to know:
 
 - There is no forward-pass count. Key passes and progressive carries stand in, and the scout is told.
 - Three stats from the brief are not in `kpi_definitions`, so they were added: tackles won, progressive carries
