@@ -149,8 +149,7 @@ def test_a_failure_waits_to_be_shown_and_keeps_the_saved_search(jobs):
 def test_an_update_while_the_app_is_running_replaces_the_old_objects(app, tmp_path, monkeypatch):  # noqa: F811
     """Streamlit reloads the code when a file changes, but keeps what st.cache_resource made from the old code."""
     monkeypatch.setenv("SCOUTSORT_DB", str(tmp_path / "test.db"))
-    go(app.run(), "measures")
-    assert not app.exception
+    assert not app.run().exception  # the search page, so nothing on the other pages is in the session yet
     monkeypatch.delattr(Store, "get_view")  # as if the running app was started before get_view was written
     ours = [m for m in sys.modules if m.split(".")[0] == "scoutsort"]
     for name in ours:
