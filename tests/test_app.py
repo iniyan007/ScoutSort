@@ -82,7 +82,7 @@ def test_wrong_request_can_be_retyped_in_place(app):
     app.chat_input[0].set_value("A striker under 25, strong").run()
     assert not app.exception and any("settle" in m.value for m in app.markdown)
     app.chat_input[0].set_value("Sorry, a goalkeeper under 25, good with the ball at their feet").run()
-    assert not app.exception and app.session_state.agent_state.need.role == "goalkeeper"
+    assert not app.exception and store.Store().load_search(app.session_state.search_id).need.role == "goalkeeper"
 
 
 def test_wrong_follow_up_leaves_the_list_on_screen(app):
@@ -90,3 +90,14 @@ def test_wrong_follow_up_leaves_the_list_on_screen(app):
     app.chat_input[0].set_value("blah blah").run()
     assert not app.exception and any("couldn't find a change" in m.value for m in app.markdown)
     assert any("Shortlist (" in s.value for s in app.subheader) and app.chat_input
+
+
+def test_comparison_is_explained_on_request_and_saved(app):
+    finished_search(app.run())
+    html = lambda at: " ".join(h.proto.body for h in at.get("html"))  # noqa: E731
+    assert "of the stats score" in html(app) and "Suggestion</h4>" not in html(app)  # scores at once, words on request
+    app.button(key="compare").click().run()
+    assert not app.exception and "Suggestion</h4>" in html(app)
+    assert not any(b.key == "compare" for b in app.button)
+    again = AppTest.from_file("../app.py", default_timeout=120).run()
+    assert "Suggestion</h4>" in html(again)

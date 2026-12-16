@@ -80,7 +80,8 @@ app has found your key: try one of the example searches. Press `Ctrl+C` in the t
 | "the model … was not found" | `SCOUTSORT_MODEL` must match the name in the gateway's model list exactly, including the number in front |
 | "the API could not be reached" | Check `ANTHROPIC_BASE_URL` and your connection. Your company may require its VPN |
 | "Port 8501 is already in use" | Add `--server.port 8502` to the start command and open that port instead |
-| `'Store' object has no attribute …` after updating | Restart the app, so it stops using the old code |
+| `object has no attribute …` after updating | Stop the app with `Ctrl+C` and start it again, so it stops using the old code |
+| `got an unexpected keyword argument` after updating | Streamlit is too old. Install the packages again (step 2) |
 
 Without a key the app still works on built-in keyword rules, which only follow plain phrasing.
 
@@ -105,10 +106,14 @@ Without a key the app still works on built-in keyword rules, which only follow p
 
 1. Describe the player you need, then answer or skip the questions. A list takes about 25 seconds.
 2. Mark each player **Selected**, **Watchlist** or **Not selected**, with a note if you like.
-3. To change the search, type below it, for example "make it under 21". Only what you mention changes. If the
+3. Under **Compare two players**, pick two from the list to see their scores side by side. **Explain and suggest**
+   makes the case for each, suggests who to look at first and says what to check.
+4. To change the search, type below it, for example "make it under 21". Only what you mention changes. If the
    agent can't use a message, it says why, keeps your list and lets you type again.
 
-Searches and decisions are saved on your computer, so they survive a refresh or restart. The app has no logins:
+Searches and decisions are saved on your computer, so they survive a refresh or restart. So do half-finished answers
+and edits, the players you are comparing, filters, and open tabs. You can also leave the page while a list is being
+built: the work carries on in the background. Only a message you haven't sent yet is lost. The app has no logins:
 everyone using the same running copy sees the same searches.
 
 ## How a search flows
@@ -138,12 +143,18 @@ flowchart TD
 
 Claude never scores or ranks a player, so the same brief and weights always give the same ranking.
 
+### The compare-players skill
+
+`stages/comparison.py` scores both players in each category, with the same weights as the shortlist. Claude then
+explains the result using `scoutsort/skills/compare-players/SKILL.md`. Edit that file to change what it looks at or
+how it writes, and restart the app. The limits below are in code, so editing the skill can't remove them.
+
 ## Guardrails
 
 | Risk | What stops it |
 |---|---|
 | Ranking by nationality, ethnicity or religion | Removed from the request before any model sees it. `player_demographics` can't be opened by the agent, and `Player` has no such field |
-| A name influencing the model | Claude sees a reference such as C3, never a name, team or ID |
+| A name influencing the model | Claude sees a reference such as C3 or Player A, never a name, team or ID |
 | Invented facts | Every number in a reason must appear in that player's data. One retry, then a plain template |
 | Percentiles read as stats | "43%" is only allowed when the stat itself is 43%. A percentile must be written as one |
 | Claims that can't be checked | Reasons that compare a player with the rest of the list, or with a limit, are rejected |
@@ -152,6 +163,8 @@ Claude never scores or ranks a player, so the same brief and weights always give
 | Agent deciding for the scout | It has no tool that records a decision. Reasons that say "must buy" are rejected |
 | Instructions hidden in a request | Blocked, and the plan only accepts known tools |
 | A later message quietly moving a limit | Code accepts changes only to the fields a message mentions, and reads "under 25" itself |
+| A comparison that contradicts the scores | Claude must return the same leader as the code. If it doesn't, one retry, then a plain template |
+| One player's number given to the other | Each case is checked against that player's data only. The verdict and suggestion may not contain numbers |
 | Claude being unavailable | Built-in rules take over, and the scout is told |
 
 The number check does not catch a wrong description without a number, such as "calm under pressure".

@@ -6,10 +6,11 @@ reason can never add markup to the page.
 
 from __future__ import annotations
 
+import re
 from html import escape
 
 from .config import SKIPPED
-from .models import METRICS, Answer, Candidate
+from .models import METRICS, Answer, Candidate, Comparison, HeadToHead
 
 CSS = """
 <style>
@@ -90,6 +91,31 @@ CSS = """
 .ss-stat small { display: block; font-size: .72rem; color: #5b7472; margin-top: .2rem; }
 .ss-bar { height: 6px; border-radius: 999px; background: #e4eeed; margin-top: .25rem; overflow: hidden; }
 .ss-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #6cc5b9, #14877f); }
+
+/* comparing two players */
+.ss-vs { border: 1px solid #e0ebea; border-radius: 14px; background: #fff; padding: 1.1rem 1.2rem; margin: .3rem 0 .8rem; }
+.ss-vs-row { display: grid; grid-template-columns: 1fr minmax(120px, 170px) 1fr; gap: 1rem; align-items: center; }
+.ss-vs-row + .ss-vs-row { margin-top: .7rem; }
+.ss-vs-who { text-align: center; }
+.ss-vs-who .ss-name { margin-top: .4rem; overflow-wrap: anywhere; }
+.ss-vs-mid { text-align: center; font-size: .82rem; color: #1f2d33; line-height: 1.3; }
+.ss-vs-mid small { display: block; color: #5b7472; font-size: .72rem; }
+.ss-vs-side { display: flex; align-items: center; gap: .6rem; font-size: .85rem; color: #5b7472; }
+.ss-vs-side.left { flex-direction: row-reverse; }
+.ss-vs-side .ss-bar { flex: 1; margin: 0; }
+.ss-vs-side.left .ss-bar i { margin-left: auto; }
+.ss-vs-side .ss-bar i { background: #b5c7c5; }
+.ss-vs-side.best .ss-bar i { background: #14877f; }
+.ss-vs-side.best b { color: #0f5f59; }
+.ss-vs-side b { min-width: 2.2rem; text-align: center; font-weight: 600; }
+.ss-ai { border-left: 3px solid #14877f; background: #f4f9f9; border-radius: 0 10px 10px 0; padding: .9rem 1.1rem;
+  margin: .2rem 0 .9rem; color: #1f2d33; line-height: 1.55; }
+.ss-ai-verdict { font-size: 1.05rem; font-weight: 600; color: #12312f; }
+.ss-ai-cases { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: .8rem 1.4rem; margin: .7rem 0; }
+.ss-ai h4 { font-size: .85rem; font-weight: 700; color: #0f5f59; margin: 0 0 .1rem; padding: 0; }
+.ss-ai p { margin: 0 0 .6rem; }
+.ss-ai p:last-of-type { margin-bottom: 0; }
+.ss-ai small { display: block; color: #5b7472; margin-top: .6rem; }
 
 /* conversation */
 .ss-thread { display: flex; flex-direction: column; gap: .85rem; margin: .4rem 0 .9rem; }
@@ -240,16 +266,16 @@ def tiles(items: list[tuple[str, object, str]]) -> str:
         for label, value, tone in items) + "</div>"
 
 
-def score_badge(c: Candidate) -> str:
+def score_badge(c: Candidate, level: bool = True) -> str:
     provisional = c.rank is None
     tip = "Fit out of 100: 85% stats, 15% position." + (" Provisional, because of the few minutes played."
                                                          if provisional else "")
     rank = '<span class="ss-rank prov">Not ranked</span>' if provisional else f'<span class="ss-rank">#{c.rank}</span>'
-    level = '<div class="ss-level">Level with the player above</div>' if c.level_with_previous else ""
+    note = '<div class="ss-level">Level with the player above</div>' if level and c.level_with_previous else ""
     score = max(0, min(100, round(c.score)))
     return (f'<div class="ss-score" title="{esc(tip)}">{rank}'
             f'<div class="ss-ring{" prov" if provisional else ""}" style="--p:{score}"><span>{score}</span></div>'
-            f"{level}</div>")
+            f"{note}</div>")
 
 
 def player_body(c: Candidate, wage: str, top: int = 3) -> str:
@@ -270,6 +296,49 @@ def player_body(c: Candidate, wage: str, top: int = 3) -> str:
             f'<div class="ss-reason">{esc(c.reason)}</div>'
             + (f'<div class="ss-stats" title="Top weighted stats: value, then percentile against peers">{stats}</div>'
                if stats else ""))
+
+
+def head_to_head(a: Candidate, b: Candidate, result: HeadToHead) -> str:
+    """Both fit scores, then every category with the stronger side coloured."""
+    middle = {"A": f"{a.player.name} fits better", "B": f"{b.player.name} fits better",
+              "level": "Level: too close to separate", "too_early": "Too early to call: few minutes played"}
+
+    def who(c: Candidate) -> str:
+        return f'<div class="ss-vs-who">{score_badge(c, level=False)}<div class="ss-name">{esc(c.player.name)}</div></div>'
+
+    def side(score: float | None, place: str, best: bool) -> str:
+        shown = "n/a" if score is None else f"{score:.0f}"
+        return (f'<div class="ss-vs-side {place}{" best" if best else ""}"><b>{shown}</b>'
+                f'<div class="ss-bar"><i style="width:{score or 0:.0f}%"></i></div></div>')
+
+    rows = "".join(
+        f'<div class="ss-vs-row">{side(s.a, "left", s.stronger == "A")}'
+        f'<div class="ss-vs-mid">{esc(s.category)}<small>{s.share}% of the stats score</small></div>'
+        f'{side(s.b, "right", s.stronger == "B")}</div>' for s in result.categories)
+    return (f'<div class="ss-vs"><div class="ss-vs-row">{who(a)}'
+            f'<div class="ss-vs-mid"><b>{esc(middle[result.leans_to])}</b></div>{who(b)}</div>{rows}</div>')
+
+
+def comparison_note(comparison: Comparison, a: Candidate, b: Candidate) -> str:
+    """The skill's answer. The model only knows Player A and Player B, so the names go in here.
+
+    `a` and `b` are in the order on screen, which may be the other way round from when it was written.
+    """
+    note = comparison.note
+    letters = {comparison.a: "A", comparison.b: "B"}
+    names = {letters[c.player.id]: c.player.name for c in (a, b)}
+
+    def say(text: str) -> str:
+        # In one pass, so a name that happens to contain "Player B" isn't replaced again.
+        return esc(re.sub(r"\bplayer ([AB])\b", lambda m: names[m[1].upper()], text, flags=re.I))
+
+    cases = {"A": note.case_for_a, "B": note.case_for_b}
+    shown = "".join(f"<div><h4>The case for {esc(c.player.name)}</h4>{say(cases[letters[c.player.id]])}</div>" for c in (a, b))
+    plain = "<small>Written by the built-in rules, not by Claude.</small>" if comparison.plain else ""
+    return (f'<div class="ss-ai"><div class="ss-ai-verdict">{say(note.verdict)}</div>'
+            f'<div class="ss-ai-cases">{shown}</div>'
+            f"<h4>Suggestion</h4><p>{say(note.suggestion)}</p>"
+            f"<h4>Check first</h4><p>{say(note.check_first)}</p>{plain}</div>")
 
 
 def avatar(who: str) -> str:

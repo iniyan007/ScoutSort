@@ -20,6 +20,7 @@ from .models import (
     METRICS,
     Answer,
     Clarification,
+    ComparisonNote,
     MetricPriority,
     Need,
     NeedField,
@@ -28,6 +29,7 @@ from .models import (
     ReasonSet,
     Understanding,
 )
+from .skills import load_skill
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -42,6 +44,7 @@ class Engine(Protocol):
     def understand(self, context: dict, answers: list[Answer]) -> Understanding: ...
     def plan(self, need: Need, metrics: dict[str, str]) -> PlanDraft: ...
     def explain(self, need: Need, facts: list[dict], feedback: dict[str, str]) -> ReasonSet: ...
+    def compare(self, need: Need, facts: dict, feedback: dict[str, str]) -> ComparisonNote: ...
 
 
 # -------------------------------------------------------------------- Claude
@@ -191,6 +194,12 @@ class ClaudeEngine:
         if feedback:
             payload["fix_these_problems_from_your_last_attempt"] = feedback
         return self._ask(EXPLAIN, payload, ReasonSet)
+
+    def compare(self, need: Need, facts: dict, feedback: dict[str, str]) -> ComparisonNote:
+        payload: dict = {"need": need.model_dump(), **facts}
+        if feedback:
+            payload["fix_these_problems_from_your_last_attempt"] = feedback
+        return self._ask(load_skill("compare-players"), payload, ComparisonNote)
 
 
 # --------------------------------------------------------------------- rules
@@ -353,6 +362,9 @@ class RuleEngine:
     def explain(self, need: Need, facts: list[dict], feedback: dict[str, str]) -> ReasonSet:
         return ReasonSet(reasons=[Reason(ref=f["ref"], reason=template_reason(f)) for f in facts])
 
+    def compare(self, need: Need, facts: dict, feedback: dict[str, str]) -> ComparisonNote:
+        return template_comparison(facts)
+
 
 def template_reason(facts: dict) -> str:
     """A plain sentence built only from facts. Also the last resort for a rejected reason."""
@@ -370,6 +382,38 @@ def template_reason(facts: dict) -> str:
     if weakest not in stats[:2] and weakest["percentile"] < 45:
         text += f"; weaker on {weakest['stat']}"
     return text + "."
+
+
+def template_comparison(facts: dict) -> ComparisonNote:
+    """A plain comparison built only from facts. Also the last resort for a rejected one."""
+    result = facts["head_to_head"]
+    leans_to = result["leans_to"]
+    best = {ref: " and ".join([c["category"].lower() for c in result["categories"] if c["stronger"] == ref][:2])
+            for ref in "AB"}
+
+    if leans_to in ("A", "B"):
+        other = "B" if leans_to == "A" else "A"
+        verdict = f"Player {leans_to} fits this need better overall" + (
+            f", and is stronger in {best[leans_to]}." if best[leans_to] else ".")
+        suggestion = f"Look at Player {leans_to} first. " + (
+            f"Player {other} is the better choice if {best[other]} matters more to you." if best[other]
+            else f"Player {other} is not clearly stronger in any category.")
+    else:
+        verdict = ("The two fit this need equally well overall." if leans_to == "level" else
+                   "It is too early to call, because the sample of minutes is too small.")
+        pulls = [f"Player {ref} is stronger in {best[ref]}." for ref in "AB" if best[ref]]
+        suggestion = " ".join(["It depends on what matters more to you.", *pulls] if pulls
+                              else ["The stats don't separate them, so watch both play."])
+    for ref in "AB":
+        if facts[ref]["outside_limit"]:
+            suggestion += f" Player {ref} misses one of your limits."
+
+    flagged = " and ".join(f"Player {ref}" for ref in "AB" if facts[ref]["warnings"])
+    return ComparisonNote(
+        leans_to=leans_to, verdict=verdict, suggestion=suggestion,
+        case_for_a=template_reason(facts["A"]), case_for_b=template_reason(facts["B"]),
+        check_first=f"Read the flags on {flagged} before you decide." if flagged
+        else "Neither player has a flag, so watching them play is the next step.")
 
 
 def make_engine() -> Engine:

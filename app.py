@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -17,7 +18,9 @@ from scoutsort.config import DEFAULT_SHORTLIST_SIZE, ROOT, TARGETS
 from scoutsort.data import load_dataset
 from scoutsort.engines import RuleEngine, make_engine
 from scoutsort.guardrails import check_request
+from scoutsort.jobs import Job, Jobs
 from scoutsort.models import METRICS, ROLE_POSITIONS, AgentState, Candidate, Decision, Need, Phase
+from scoutsort.stages.comparison import head_to_head
 from scoutsort.stages.orchestration import ScoutAgent
 from scoutsort.store import Store
 from scoutsort import ui
@@ -38,14 +41,72 @@ SERIOUS = ("Limited data", "Currently injured", "Long injury", "Injury with", "W
            "Height not")
 
 
+# When a file changes, Streamlit reloads all of our code but keeps cached objects made from the old code.
+# The class is a new one after a reload, so using it as the cache key makes new objects too.
+CODE = id(Store)
+
+
 @st.cache_resource
-def get_agent() -> ScoutAgent:
+def _agent(code: int) -> ScoutAgent:
     return ScoutAgent(make_engine(), load_dataset())
 
 
 @st.cache_resource
-def get_store() -> Store:
+def _store(code: int) -> Store:
     return Store()
+
+
+@st.cache_resource
+def _jobs(code: int) -> Jobs:
+    return Jobs(get_store(), get_agent().engine.name)
+
+
+def get_agent() -> ScoutAgent:
+    return _agent(CODE)
+
+
+def get_store() -> Store:
+    return _store(CODE)
+
+
+def get_jobs() -> Jobs:
+    return _jobs(CODE)
+
+
+# --------------------------------------------------------------------- state
+#
+# The store holds everything that matters. The session only knows which search is open.
+# Streamlit forgets a widget's value as soon as its page is left, so widgets go through
+# `remember`, which saves each change and puts it back, also after a refresh or a restart.
+
+
+def remember(key: str, default=None, options: Iterable | None = None) -> dict:
+    """Arguments for a widget that keeps its value. A saved choice that is no longer offered is dropped."""
+    value = st.session_state[key] if key in st.session_state else get_store().get_view(key, default)
+    if options is not None:
+        options = list(options)
+        if isinstance(value, list):
+            value = [v for v in value if v in options]
+        elif value is not None and value not in options:
+            value = default
+    if key not in st.session_state or st.session_state[key] != value:
+        st.session_state[key] = value
+    return {"key": key, "on_change": save_view, "args": (key,)}
+
+
+def save_view(key: str) -> None:
+    get_store().set_view(key, st.session_state[key])
+
+
+def current_search() -> tuple[AgentState | None, Job | None]:
+    """The open search and the job working on it, if any.
+
+    The job comes first: it saves its result before it disappears, so the store is up to date without one.
+    """
+    sid = st.session_state.get("search_id")
+    if job := get_jobs().running(sid):
+        return job.before, job
+    return (get_store().load_search(sid) if sid else None), None
 
 
 # ------------------------------------------------------------------- actions
@@ -64,50 +125,54 @@ def bot_turn(name: str) -> Iterator[None]:
             yield
 
 
-def keep(state: AgentState) -> None:
-    """Shows this state and saves it, so leaving the page never loses a search."""
-    st.session_state.agent_state = state
-    get_store().save_search(st.session_state.search_id, state, get_agent().engine.name)
-
-
 def begin(request: str) -> None:
-    with st.spinner("Reading your request"):
-        state = get_agent().start(request, shortlist_length())
-    st.session_state.search_id = uuid.uuid4().hex
-    keep(state)
-    get_store().set_setting("open_search", st.session_state.search_id)
+    sid, size, agent = uuid.uuid4().hex, shortlist_length(), get_agent()
+    before = AgentState(request=request, as_typed=request, shortlist_size=size)
+    get_jobs().start(sid, before, "Reading your request", lambda _, __: agent.start(request, size))
+    open_search(sid)
 
 
 def open_search(search_id: str) -> None:
-    if state := get_store().load_search(search_id):
-        st.session_state.search_id, st.session_state.agent_state = search_id, state
-        get_store().set_setting("open_search", search_id)
+    st.session_state.search_id = search_id
+    get_store().set_setting("open_search", search_id)
 
 
 def reset() -> None:
-    for key in ("agent_state", "search_id"):
-        st.session_state.pop(key, None)
-    get_store().set_setting("open_search", "")
+    open_search("")
 
 
-# The steps below work on a copy. If the scout leaves while Claude is still answering,
-# the saved search stays as it was and can simply be continued.
+def watch(job: Job) -> None:
+    """Shows progress until the job is done. Leaving the page only stops the watching."""
+    with st.status(job.label, expanded=bool(job.progress) or job.label == BUILDING) as status:
+        shown, pulse = 0, st.empty()
+        while True:
+            done = job.future.done()  # read before the progress, so the last line isn't missed
+            for line in job.progress[shown:]:
+                st.write(line)
+                shown += 1
+            if done:
+                break
+            pulse.empty()  # gives Streamlit a moment to stop this run when the scout moves on
+            time.sleep(0.1)
+        if job.future.exception():
+            get_jobs().clear(st.session_state.search_id, job)
+        job.future.result()
+        status.update(state="complete", expanded=False)
 
 
-def run_search(state: AgentState) -> None:
-    state = state.model_copy(deep=True)
-    past = get_store().past_decisions(except_search=st.session_state.search_id)
-    with bot_turn("working"), st.status("Building your shortlist", expanded=True) as status:
-        get_agent().run(state, past, progress=st.write)
-        status.update(label="Shortlist ready", state="complete", expanded=False)
-    keep(state)
+BUILDING = "Building your shortlist"
 
 
-def change(state: AgentState, step: Callable[[AgentState], AgentState]) -> None:
-    state = state.model_copy(deep=True)
-    with st.spinner("Updating the brief"):
-        state = step(state)
-    keep(state)
+def run_search(state: AgentState) -> Job:
+    agent, sid = get_agent(), st.session_state.search_id
+    past = get_store().past_decisions(except_search=sid)
+    return get_jobs().start(sid, state, BUILDING, lambda s, progress: agent.run(s, past, progress))
+
+
+def change(step: Callable[[AgentState], AgentState], doing: str = "Updating the brief", inline: bool = False) -> None:
+    if earlier := get_jobs().running(st.session_state.search_id):
+        watch(earlier)  # so this change builds on its result
+    watch(get_jobs().start(st.session_state.search_id, current_search()[0], doing, lambda s, _: step(s), inline))
     st.rerun()
 
 
@@ -116,6 +181,11 @@ def save_decision(player_id: str) -> None:
     choice = st.session_state.get(f"decision-{sid}-{player_id}")
     note = st.session_state.get(f"note-{sid}-{player_id}", "")
     get_store().decide(sid, player_id, Decision(choice) if choice else None, note)
+
+
+def save_rating(search_id: str) -> None:
+    if (stars := st.session_state[f"rating-{search_id}"]) is not None:
+        get_store().rate(search_id, stars + 1)
 
 
 # ------------------------------------------------------------------- display
@@ -175,18 +245,33 @@ def player_card(c: Candidate, decided: dict) -> None:
                           on_change=save_decision, args=(p.id,))
 
 
-def comparison(players: list[Candidate]) -> None:
+def comparison(state: AgentState, players: list[Candidate]) -> None:
     st.subheader("Compare two players")
     if len(players) < 2:
         st.caption("You need at least two players on the list to compare.")
         return
     by_id = {c.player.id: c for c in players}
     left, right = st.columns(2)
-    a = by_id[left.selectbox("First player", by_id, format_func=lambda i: by_id[i].player.name)]
-    b = by_id[right.selectbox("Second player", by_id, index=1, format_func=lambda i: by_id[i].player.name)]
+    ids, sid = list(by_id), st.session_state.search_id
+    a = by_id[left.selectbox("First player", ids, format_func=lambda i: by_id[i].player.name,
+                             **remember(f"compare-a-{sid}", ids[0], ids))]
+    b = by_id[right.selectbox("Second player", ids, format_func=lambda i: by_id[i].player.name,
+                              **remember(f"compare-b-{sid}", ids[1], ids))]
     if a is b:
         st.caption("Pick two different players.")
         return
+
+    st.html(ui.head_to_head(a, b, head_to_head(a, b, state.plan.metric_weights, state.need.min_minutes or 0)))
+    agent, pair = get_agent(), {a.player.id, b.player.id}
+    if job := get_jobs().running(st.session_state.search_id):
+        watch(job)  # started before the scout left the page, or clicked something else
+    state, _ = current_search()
+    if done := next((c for c in state.comparisons if {c.a, c.b} == pair), None):
+        st.html(ui.comparison_note(done, a, b))
+    elif st.button("Explain and suggest", key="compare", type="primary", icon=":material/compare_arrows:",
+                   help="Explains these scores for your brief and suggests who to look at first. You decide."):
+        change(lambda s: agent.compare(s, a, b), "Comparing the two players", inline=True)
+    st.caption("Category scores run from 0 to 100, and 50 is average for the role. They use the same weights as the shortlist.")
 
     # Two players can share a first name or surname, so the columns use full names.
     name_a, name_b = a.player.name, b.player.name
@@ -217,8 +302,9 @@ def comparison(players: list[Candidate]) -> None:
 
 
 def how_it_was_made(state: AgentState) -> None:
-    with st.expander("How this list was made"):
-        checks, weights, steps = st.tabs(["Checks", "Weights", "Agent steps"])
+    with st.expander("How this list was made", **remember("how-open", False)):
+        names = ["Checks", "Weights", "Agent steps"]
+        checks, weights, steps = st.tabs(names, **remember("how-tab", names[0], names))
         with checks:
             for c in state.shortlist.checks:
                 icon = ":green[:material/check_circle:]" if c.passed else ":orange[:material/warning:]"
@@ -236,56 +322,65 @@ def how_it_was_made(state: AgentState) -> None:
 
 
 def edit_brief(state: AgentState) -> None:
-    n = state.need
-    with st.expander("Change the brief"), st.form("edit"):
-        st.caption("Leave a box empty for no limit.")
+    n, agent = state.need, get_agent()
+    # Every change to the brief adds an answer, so a half-finished edit is kept until the brief moves on.
+    draft = f"edit-{st.session_state.search_id}-{len(state.answers)}"
+    feet = [None, "LEFT", "RIGHT"]
+    with st.expander("Change the brief", **remember(f"{draft}-open", False)):
+        st.caption("Leave a box empty for no limit. Nothing changes until you update the shortlist.")
         a, b, c = st.columns(3)
-        role = a.selectbox("Role", list(ROLE_POSITIONS), index=list(ROLE_POSITIONS).index(n.role))
-        max_age = b.number_input("Oldest age", 15, 45, n.max_age)
-        max_wage = c.number_input("Highest weekly wage (€)", 100, 2_000_000, n.max_weekly_wage, step=500)
-        months = a.number_input("Contract ends within (months)", 1, 72, n.max_contract_months)
-        minutes = b.number_input("Minutes needed for a ranking", 0, 5000, n.min_minutes, step=90)
-        foot = c.selectbox("Preferred foot", [None, "LEFT", "RIGHT"], index=[None, "LEFT", "RIGHT"].index(n.preferred_foot),
-                           format_func=lambda x: x.capitalize() if x else "Either")
-        style = st.text_input("Playing style", n.style or "")
-        if st.form_submit_button("Update shortlist", type="primary"):
+        role = a.selectbox("Role", list(ROLE_POSITIONS), **remember(f"{draft}-role", n.role, ROLE_POSITIONS))
+        max_age = b.number_input("Oldest age", 15, 45, None, **remember(f"{draft}-age", n.max_age))
+        max_wage = c.number_input("Highest weekly wage (€)", 100, 2_000_000, None, step=500,
+                                  **remember(f"{draft}-wage", n.max_weekly_wage))
+        months = a.number_input("Contract ends within (months)", 1, 72, None,
+                                **remember(f"{draft}-months", n.max_contract_months))
+        minutes = b.number_input("Minutes needed for a ranking", 0, 5000, None, step=90,
+                                 **remember(f"{draft}-minutes", n.min_minutes))
+        foot = c.selectbox("Preferred foot", feet, format_func=lambda x: x.capitalize() if x else "Either",
+                           **remember(f"{draft}-foot", n.preferred_foot, feet))
+        style = st.text_input("Playing style", **remember(f"{draft}-style", n.style or ""))
+        if st.button("Update shortlist", type="primary", key="update-brief"):
             checked = check_request(style) if style.strip() else None
-            for notice in checked.notices if checked else []:
-                state.notice(notice)
             need = n.model_copy(update={
                 "role": role, "max_age": max_age, "max_weekly_wage": max_wage, "max_contract_months": months,
                 "min_minutes": minutes, "preferred_foot": foot,
                 "style": checked.text if checked and not checked.blocked else None})
-            change(state, lambda s: get_agent().revise(s, need))
+
+            def revise(s: AgentState) -> AgentState:
+                for notice in checked.notices if checked else []:
+                    s.notice(notice)
+                return agent.revise(s, need)
+            change(revise)
 
 
 # --------------------------------------------------------------------- pages
 
 
 def ask_questions(state: AgentState) -> None:
+    # Not a form: a form keeps what is typed in the browser, and loses it when the page is left.
+    agent, given = get_agent(), {}
     with bot_turn("questions"):
         st.html('<div class="ss-who">ScoutSort</div>')
         st.markdown("Before I search, help me settle this." if len(state.questions) == 1
                     else f"Before I search, help me settle {len(state.questions)} things.")
-        with st.form(f"questions-{state.rounds}", enter_to_submit=False, border=False):
-            for q in state.questions:
-                key = f"q-{st.session_state.search_id}-{state.rounds}-{q.field}"
-                st.pills(f"**{q.text}**", q.options, key=key, help=q.why)
-                st.text_input(q.text, key=key + "-own", placeholder="Or type your own answer", label_visibility="collapsed")
-            go, skip, _ = st.columns([1, 1, 3])
-            sent = go.form_submit_button("Continue", type="primary", width="stretch")
-            skipped = skip.form_submit_button("Skip these", width="stretch",
-                                              help="I'll search without these limits and list what I assumed.")
-        if sent or skipped:
-            answers = {}
-            for q in state.questions:
-                key = f"q-{st.session_state.search_id}-{state.rounds}-{q.field}"
-                answers[q.field] = "" if skipped else (st.session_state[key + "-own"] or st.session_state[key] or "")
-            change(state, lambda s: get_agent().answer(s, answers))
+        for q in state.questions:
+            key = f"q-{st.session_state.search_id}-{state.rounds}-{q.field}"
+            picked = st.pills(f"**{q.text}**", q.options, help=q.why, **remember(key, None, q.options))
+            typed = st.text_input(q.text, placeholder="Or type your own answer", label_visibility="collapsed",
+                                  **remember(key + "-own", ""))
+            given[q.field] = typed or picked or ""
+        go, skip, _ = st.columns([1, 1, 3])
+        sent = go.button("Continue", type="primary", width="stretch", key="questions-continue")
+        skipped = skip.button("Skip these", width="stretch", key="questions-skip",
+                              help="I'll search without these limits and list what I assumed.")
+    if sent or skipped:
+        change(lambda s: agent.answer(s, {} if skipped else given))
 
 
 def try_again(state: AgentState) -> None:
     """After a request the agent couldn't use: say why, show what works, and take another."""
+    agent = get_agent()
     with bot_turn("retry"):
         st.html('<div class="ss-who">ScoutSort</div>')
         st.markdown(state.message)
@@ -293,7 +388,7 @@ def try_again(state: AgentState) -> None:
                     "age, wage or contract. Or start from an example:")
         example_buttons()
     if text := st.chat_input("For example: a striker under 25, strong, up to €10k a week"):  # pinned to the bottom
-        change(state, lambda s: get_agent().retry(s, text))
+        change(lambda s: agent.retry(s, text))
 
 
 def example_buttons() -> None:
@@ -303,7 +398,7 @@ def example_buttons() -> None:
 
 
 def show_results(state: AgentState) -> None:
-    s, store, sid = state.shortlist, get_store(), st.session_state.search_id
+    s, store, sid, agent = state.shortlist, get_store(), st.session_state.search_id, get_agent()
     decided = store.decisions_for(sid)
     st.subheader(brief_line(state))
     st.html(ui.plan_note(state.need.style, state.plan.approach, state.assumptions))
@@ -337,11 +432,12 @@ def show_results(state: AgentState) -> None:
             player_card(c, decided)
 
     if s.ranked or s.limited_data or s.near_misses:
-        comparison(s.ranked + s.limited_data + s.near_misses)
+        comparison(state, s.ranked + s.limited_data + s.near_misses)
         st.markdown("**How confident are you in these reasons?**")
-        rating = st.feedback("stars", key=f"rating-{sid}")
-        if rating is not None:
-            store.rate(sid, rating + 1)
+        stars = f"rating-{sid}"
+        if stars not in st.session_state and (saved := store.rating(sid)):
+            st.session_state[stars] = saved - 1
+        st.feedback("stars", key=stars, on_change=save_rating, args=(sid,))
     how_it_was_made(state)
     for role in state.other_roles:
         st.button(f"You also mentioned a {role}. Search for one now", key=f"other-{role}",
@@ -350,7 +446,7 @@ def show_results(state: AgentState) -> None:
     # scroll the page to the bottom on every update and hide the shortlist.
     with st.container(key="chatbar"):
         if text := st.chat_input("Tell me what to change, for example: make it under 21"):
-            change(state, lambda s: get_agent().follow_up(s, text))
+            change(lambda s: agent.follow_up(s, text))
 
 
 def suggestions(n: Need) -> list[str]:
@@ -371,6 +467,7 @@ def suggestions(n: Need) -> list[str]:
 
 def refine(state: AgentState) -> None:
     """Change the search: type it, pick a suggestion, or edit the brief field by field."""
+    agent = get_agent()
     with st.container(border=True, key="refine"):
         st.html('<div class="ss-section">Refine this search</div>'
                 '<div class="ss-sub">Type a change in the box at the bottom of the page, or pick one here. '
@@ -379,7 +476,7 @@ def refine(state: AgentState) -> None:
             st.html('<span class="ss-try">Try</span>', width="content")
             for i, label in enumerate(suggestions(state.need)):
                 if st.button(label, key=f"suggest-{i}", icon=":material/tune:"):
-                    change(state, lambda s, t=label: get_agent().follow_up(s, t))
+                    change(lambda s, t=label: agent.follow_up(s, t))
         edit_brief(state)
 
 
@@ -395,7 +492,7 @@ def closing(state: AgentState) -> str:
 
 
 def search_page() -> None:
-    state: AgentState | None = st.session_state.get("agent_state")
+    state, job = current_search()
     with st.sidebar:
         saved = shortlist_length()
         size = st.number_input("Shortlist length", 3, 20, saved, help="Applies to your next search.")
@@ -425,6 +522,13 @@ def search_page() -> None:
     st.html(ui.page_head("Find a player"))
     st.html(ui.conversation(state.as_typed or state.request, state.answers, state.notices, closing(state)))
 
+    if state.phase is Phase.READY and not job:
+        job = run_search(state)
+    if job and not job.inline:
+        with bot_turn("working"):
+            watch(job)
+        st.rerun()
+
     if state.phase is Phase.DECLINED:
         try_again(state)
     elif state.message:
@@ -436,11 +540,12 @@ def search_page() -> None:
         if text := st.chat_input("Typed the wrong thing? Enter a new request here"):  # pinned to the bottom
             begin(text)
             st.rerun()
-    elif state.phase is Phase.READY:
-        run_search(state)
-        st.rerun()
     elif state.phase is Phase.DONE:
         show_results(state)
+
+
+def save_decision_tab() -> None:
+    get_store().set_view("decisions-tab", st.session_state["decisions-tab"].rsplit(" (", 1)[0])
 
 
 def decisions_page() -> None:
@@ -467,13 +572,18 @@ def decisions_page() -> None:
     ]))
 
     find, roles = st.columns([3, 2], vertical_alignment="bottom")
-    text = find.text_input("Find a player", placeholder="Name, team, league or note", key="decisions-find").strip().lower()
+    text = find.text_input("Find a player", placeholder="Name, team, league or note", **remember("decisions-find", "")).strip().lower()
     searches = sorted({i["search"] for i in items if i["search"]})
-    chosen = roles.multiselect("Search", searches, placeholder="All searches", key="decisions-role")
+    chosen = roles.multiselect("Search", searches, placeholder="All searches",
+                               **remember("decisions-role", [], searches))
     shown = [i for i in items if (not text or text in " ".join(str(i[k]) for k in ("name", "team", "league", "note")).lower())
              and (not chosen or i["search"] in chosen)]
 
-    tabs = st.tabs([f"{d.value} ({sum(i['decision'] == d.value for i in shown)})" for d in Decision])
+    labels = {f"{d.value} ({sum(i['decision'] == d.value for i in shown)})": d.value for d in Decision}
+    # The count in a label changes, so the open tab is remembered by its decision.
+    opened = get_store().get_view("decisions-tab", Decision.SELECTED.value)
+    st.session_state["decisions-tab"] = next(label for label, value in labels.items() if value == opened)
+    tabs = st.tabs(list(labels), key="decisions-tab", on_change=save_decision_tab)
     for tab, decision in zip(tabs, Decision):
         group = [i for i in shown if i["decision"] == decision.value]
         with tab:
@@ -487,7 +597,7 @@ def decisions_page() -> None:
                 "Player": i["name"], "Age": i["age"], "Position": i["positions"], "Team": i["team"],
                 "League": i["league"], "Wage": i["wage"], "Contract end": i["contract"], "Search": i["search"],
                 "Note": i["note"], "Decided": i["when"]} for i in group])
-            with st.expander("Show as a table"):
+            with st.expander("Show as a table", **remember(f"table-{decision.name}", False)):
                 st.dataframe(table, hide_index=True, width="stretch")
             st.download_button("Download as CSV", table.to_csv(index=False),
                                f"{decision.value.lower().replace(' ', '-')}.csv", "text/csv",
@@ -575,7 +685,7 @@ def measures_page() -> None:
     with chart:
         league_chart(usual)
 
-    with st.expander("All measures as a table"):
+    with st.expander("All measures as a table", **remember("measures-table", False)):
         st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
         st.caption("The brief's remaining measure, the share of signed players the tool had found, needs signing "
                    "records that the data doesn't have.")
@@ -583,8 +693,7 @@ def measures_page() -> None:
 
 if "restored" not in st.session_state:  # a new session: first visit, refresh, or the app was restarted
     st.session_state.restored = True
-    if last := get_store().get_setting("open_search", ""):
-        open_search(last)
+    st.session_state.search_id = get_store().get_setting("open_search", "")
 
 PAGES = {
     "search": st.Page(search_page, title="Search", icon=":material/search:", default=True),

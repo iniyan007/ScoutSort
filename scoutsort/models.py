@@ -248,6 +248,42 @@ class ReasonSet(BaseModel):
     reasons: list[Reason]
 
 
+Lean = Literal["A", "B", "level", "too_early"]
+
+
+class CategoryScore(BaseModel):
+    category: str
+    share: int  # percent of the stats score
+    a: float | None  # 0 to 100, None when the player has nothing to judge here
+    b: float | None
+    stronger: Literal["A", "B", "even", "unknown"]
+
+
+class HeadToHead(BaseModel):
+    """Two players scored against each other. Worked out in code, never by a model."""
+
+    leans_to: Lean
+    categories: list[CategoryScore]
+
+
+class ComparisonNote(BaseModel):
+    """What the compare-players skill writes. The players are only known as Player A and Player B."""
+
+    leans_to: Lean = Field(description="Copied from head_to_head")
+    verdict: str
+    case_for_a: str
+    case_for_b: str
+    suggestion: str
+    check_first: str
+
+
+class Comparison(BaseModel):
+    a: str  # player ids
+    b: str
+    note: ComparisonNote
+    plain: bool = False  # written by the built-in template
+
+
 class Check(BaseModel):
     name: str
     passed: bool
@@ -297,6 +333,7 @@ class AgentState(BaseModel):
     message: str = ""
     plan: Plan | None = None
     shortlist: Shortlist | None = None
+    comparisons: list[Comparison] = []
     trace: list[TraceEvent] = []
 
     def log(self, stage: str, message: str, ms: int | None = None) -> None:

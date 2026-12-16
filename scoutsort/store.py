@@ -5,6 +5,7 @@ Only the web page calls `decide`. The agent is never given this module.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -101,6 +102,19 @@ class Store:
     def rate(self, search_id: str, confidence: int) -> None:
         with self._db() as db:
             db.execute("UPDATE searches SET confidence = ? WHERE id = ?", (confidence, search_id))
+
+    def rating(self, search_id: str) -> int | None:
+        with self._db() as db:
+            row = db.execute("SELECT confidence FROM searches WHERE id = ?", (search_id,)).fetchone()
+            return row["confidence"] if row else None
+
+    def get_view(self, key: str, default):
+        """What the scout last picked, typed or opened in one widget."""
+        saved = self.get_setting(f"view:{key}", "")
+        return json.loads(saved) if saved else default
+
+    def set_view(self, key: str, value) -> None:
+        self.set_setting(f"view:{key}", json.dumps(value))
 
     def get_setting(self, key: str, default: str) -> str:
         with self._db() as db:

@@ -50,6 +50,11 @@ CONTRACT_SOON_MONTHS = 12
 LONG_INJURY_DAYS = 60  # over the last 24 months
 LEVEL_SCORE_GAP = 1.0
 
+# --- Comparing two players ----------------------------------------------------
+# A category score averages a few percentiles, so it moves more than the fit score
+# and needs a wider gap before one player counts as stronger.
+EVEN_CATEGORY_GAP = 5.0
+
 # --- Conversation -------------------------------------------------------------
 MAX_QUESTIONS_PER_ROUND = 3
 MAX_QUESTION_ROUNDS = 2

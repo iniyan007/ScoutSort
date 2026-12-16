@@ -11,10 +11,19 @@ from collections.abc import Callable
 
 from ..config import SKIPPED
 from ..data import Dataset
-from ..engines import Engine, EngineError, RuleEngine, template_reason
-from ..guardrails import check_need, check_plan, check_request, public_facts, reason_problems
-from ..models import METRICS, AgentState, Answer, Need, Phase, PlanStep, metrics_for
+from ..engines import Engine, EngineError, RuleEngine, template_comparison, template_reason
+from ..guardrails import (
+    check_need,
+    check_plan,
+    check_request,
+    comparison_facts,
+    comparison_problems,
+    public_facts,
+    reason_problems,
+)
+from ..models import METRICS, AgentState, Answer, Candidate, Comparison, Need, Phase, PlanStep, metrics_for
 from . import context, evaluation, planning
+from .comparison import head_to_head
 from .execution import TOOLS, Workspace
 
 Progress = Callable[[str], None]
@@ -147,6 +156,7 @@ class ScoutAgent:
             progress: Progress = lambda _: None) -> AgentState:
         assert state.phase is Phase.READY and state.need.role
         role = state.need.role
+        state.comparisons = []  # they describe the old list and weights
 
         progress("Planning how to judge players")
         started = time.perf_counter()
@@ -208,6 +218,28 @@ class ScoutAgent:
         for ref, c in waiting.items():
             c.reason = template_reason(facts[ref])
         return len(waiting)
+
+    # ------------------------------------------------------ after the shortlist
+
+    def compare(self, state: AgentState, a: Candidate, b: Candidate) -> AgentState:
+        """Explains two listed players side by side. Checked like the reasons: one retry, then a template."""
+        assert state.plan
+        started = time.perf_counter()
+        result = head_to_head(a, b, state.plan.metric_weights, state.need.min_minutes or 0)
+        facts = comparison_facts(a, b, result)
+        plain, problems = template_comparison(facts), {}
+        for attempt in range(2):
+            note = self._call(state, "compare", state.need, facts, problems)
+            problems = comparison_problems(note, facts)
+            if not problems:
+                break
+            state.log("Guardrail", f"Rejected the comparison on attempt {attempt + 1}: "
+                                   + " | ".join(f"{k} {v}" for k, v in problems.items()))
+        else:
+            note = plain
+        state.comparisons.append(Comparison(a=a.player.id, b=b.player.id, note=note, plain=note == plain))
+        state.log("Execution", f"Compared {a.player.name} with {b.player.name}", _ms(started))
+        return state
 
     def _call(self, state: AgentState, method: str, *args):
         """Calls the engine, and falls back to the rules if it fails."""

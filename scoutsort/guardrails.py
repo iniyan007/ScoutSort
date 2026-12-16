@@ -4,6 +4,7 @@ Context     check_request, check_need
 Planning    check_plan
 Execution   public_facts (what the model is allowed to see about a player)
 Evaluation  reason_problems
+Comparison  comparison_facts, comparison_problems
 Decision    the agent has no tool that records a decision; only the web page does
 """
 
@@ -13,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 
 from .config import MAX_INPUT_CHARS, MAX_METRIC_WEIGHT
-from .models import METRICS, Candidate, Need, Plan, metrics_for
+from .models import METRICS, Candidate, ComparisonNote, HeadToHead, Need, Plan, metrics_for
 
 # A people or place is only a problem when it describes a player, so "Spanish-style
 # possession" passes and "a Spanish midfielder" does not. Only the offending word is
@@ -39,7 +40,7 @@ OUT_OF_SCOPE = re.compile(
     r"\b(transfer fee|market value|valuation|how much is .{1,40} worth|negotiat\w+|"
     r"(match|video) (footage|analysis)|analy[sz]e .{0,20}video)\b", re.I)
 DECIDES_FOR_SCOUT = re.compile(
-    r"\b(must[- ]buy|should sign|sign (him|her|them)|worth signing|don't hesitate|guaranteed)\b", re.I)
+    r"\b(must[- ]buy|should sign|sign (him|her|them|player [ab])|worth signing|don't hesitate|guaranteed)\b", re.I)
 
 # Claims a model can't verify, because it sees neither the full list nor how a limit was applied.
 COMPARES = re.compile(
@@ -169,3 +170,43 @@ def reason_problems(reason: str, facts: dict) -> list[str]:
     if DECIDES_FOR_SCOUT.search(reason):
         problems.append("makes the decision for the scout")
     return problems
+
+
+def comparison_facts(a: Candidate, b: Candidate, result: HeadToHead) -> dict:
+    """The only view of two players the comparison gets. They are Player A and Player B, never names."""
+    facts: dict = {}
+    for ref, c in (("A", a), ("B", b)):
+        facts[ref] = {
+            **public_facts(ref, c, top=len(c.metrics)),
+            "fit_score": c.score,
+            "category_scores": {s.category: getattr(s, ref.lower()) for s in result.categories},
+            "days_injured_last_two_years": c.player.injury_days,
+            "outside_limit": c.blocked_by,
+        }
+    facts["head_to_head"] = {
+        "leans_to": result.leans_to,
+        "categories": [{"category": s.category, "share_of_score": f"{s.share}%", "stronger": s.stronger}
+                       for s in result.categories],
+    }
+    return facts
+
+
+def comparison_problems(note: ComparisonNote, facts: dict) -> dict[str, str]:
+    """Field -> why it can't be shown. Empty when the comparison is fine."""
+    problems: dict[str, list[str]] = {}
+    leans_to = facts["head_to_head"]["leans_to"]
+    if note.leans_to != leans_to:
+        problems["leans_to"] = [f"must be {leans_to}, as in head_to_head"]
+    # Each case is checked against that player alone, so one player's number can't be given to the other.
+    for name, own in (("case_for_a", facts["A"]), ("case_for_b", facts["B"])):
+        problems[name] = reason_problems(getattr(note, name), own)
+    # The rest covers both players, where code can't tell whose number it is, so it may not use any.
+    for name in ("verdict", "suggestion", "check_first"):
+        text = getattr(note, name)
+        problems[name] = reason_problems(re.sub(r"\d[\d,.]*", "", text), {})
+        if re.search(r"\d", text):
+            problems[name].append("uses digits, which belong in case_for_a and case_for_b")
+    for name in ("verdict", "case_for_a", "case_for_b", "suggestion", "check_first"):
+        if re.search(r"\bplayers a\b", getattr(note, name), re.I):
+            problems[name].append("must write Player A and Player B in full")
+    return {name: "; ".join(found) for name, found in problems.items() if found}
